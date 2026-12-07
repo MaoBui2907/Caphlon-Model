@@ -1,0 +1,22 @@
+# The Dockerfile downloads the CUDA source itself and only needs the kernel patch
+# from the build context. Everything else is excluded to keep the context ~150 KB.
+.git
+.github
+assets
+metadata
+scripts
+index.html
+robots.txt
+sitemap.xml
+CNAME
+LICENSE
+NOTICE.md
+CITATION.cff
+Modelfile
+README.md
+*.gguf
+*.bin
+*.safetensors
+*.part
+*.log
+*.tar.gz
