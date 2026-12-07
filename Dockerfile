@@ -90,10 +90,19 @@ RUN cmake -S llsrc -B build -G Ninja \
 RUN set -eu; \
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64/stubs:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"; \
     test -f ./build/bin/libggml-cuda.so; \
-    ./build/bin/llama-server --version | tee /tmp/version.txt; \
+    ./build/bin/llama-server --version > /tmp/version.txt 2>&1; \
+    cat /tmp/version.txt; \
     grep -q 'version:' /tmp/version.txt; \
     cuobjdump --list-elf ./build/bin/libggml-cuda.so > /tmp/elf.txt; \
-    grep -q 'sm_75' /tmp/elf.txt; \
+    echo "== cuobjdump --list-elf (first 5) =="; head -5 /tmp/elf.txt; \
+    if ! grep -q 'sm_75' /tmp/elf.txt; then \
+      echo "FAIL: libggml-cuda.so has no sm_75 device code" >&2; \
+      echo "--- archs actually present (real) ---" >&2; \
+      grep -oE 'sm_[0-9]+' /tmp/elf.txt | sort -u >&2 || echo "(none)" >&2; \
+      echo "--- archs present (virtual/PTX) ---" >&2; \
+      cuobjdump --list-ptx ./build/bin/libggml-cuda.so 2>&1 | grep -oE 'compute_[0-9]+' | sort -u >&2 || echo "(none)" >&2; \
+      exit 1; \
+    fi; \
     cuobjdump --list-ptx ./build/bin/libggml-cuda.so > /tmp/ptx.txt || true; \
     test ! -e ./build/bin/llama-cli; \
     test ! -e ./build/bin/llama-bench; \
@@ -142,7 +151,9 @@ RUN set -eu; \
       bad="$(ldd "$f" | grep 'not found' | grep -v 'libcuda\.so' || true)"; \
       if [ -n "$bad" ]; then echo "unresolved libs in $f:" >&2; echo "$bad" >&2; exit 1; fi; \
     done; \
-    /app/llama-server --version | grep -q 'version:'
+    /app/llama-server --version > /tmp/rt-version.txt 2>&1; \
+    cat /tmp/rt-version.txt; \
+    grep -q 'version:' /tmp/rt-version.txt
 
 # The NVIDIA container runtime mounts the host driver under /usr/local/nvidia (GKE
 # only mounts it there), and the dlopened CUDA libs need /app on the loader path.

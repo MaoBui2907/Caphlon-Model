@@ -48,16 +48,11 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - name: Free disk space
-        # The CUDA devel image plus a full llama.cpp build does not fit in the
-        # default ~14 GB free. These preinstalled SDKs are unused here.
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
-                      /usr/lib/jvm 2>/dev/null || true
-          sudo docker image prune -af || true
-          df -h /
+      # Không còn bước "Free disk space": đo trên run 47738389588 cho thấy runner
+      # ubuntu-latest đã có sẵn 87 GB trống trên 145 GB TRƯỚC bước đó, và bước đó chỉ
+      # thu hồi được 957 MB nhưng tốn 88 giây. Build đầy đủ 409 object chỉ dùng
+      # ~25 GB, nên 87 GB là dư. Bỏ bước này, không bỏ khả năng phát hiện hết đĩa:
+      # nếu runner tương lai nhỏ hơn, buildx sẽ fail rõ ràng chứ không hỏng âm thầm.
 
       - name: Checkout
         uses: actions/checkout@v4
