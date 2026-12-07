@@ -130,6 +130,28 @@ curl -L -C - -o Caphlon-Model-IQ2_S.gguf \
 bash scripts/run.sh Caphlon-2-27B-PTQ1_SB.gguf 32768 1
 ```
 
+### 4. Or run the prebuilt CUDA `llama-server` image (no build, K3s / Docker)
+
+A `linux/amd64` image with the patched PrismML runtime built for CUDA 12.4 and
+`sm_75` (**RTX 2060** / Turing) is published to GHCR by
+[`.github/workflows/docker-cuda.yml`](.github/workflows/docker-cuda.yml). It contains
+**only `llama-server`** — no model, no `llama-cli`, no `llama-bench`, no web UI:
+
+```bash
+docker run --rm --gpus all -p 8080:8080 -v "$PWD:/models" \
+  ghcr.io/maobui2907/caphlon-server-cuda:cu124-latest \
+  -m /models/Caphlon-2-27B-PTQ1_SB.gguf -ngl 99 -c 32768 -fa on -ctk q8_0 -ctv q8_0
+```
+
+`GET /health` returns `{"status":"ok"}`; the OpenAI-compatible API is on `/v1`.
+The server binds `0.0.0.0:8080` by default, so `-m <path>` is the only argument you
+need. Tags are `cu124-<short-sha>` per build plus the moving `cu124-latest`; the image
+is public, no login required.
+
+Build it yourself with `docker build -t caphlon-server-cuda:local .` (the Dockerfile
+downloads the patched `PrismML-Eng/llama.cpp` source itself, so the build context is
+just `patches/`).
+
 ---
 
 ## Hardware Requirements
