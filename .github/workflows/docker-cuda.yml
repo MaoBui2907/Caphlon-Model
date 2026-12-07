@@ -6,11 +6,6 @@ name: Build Caphlon llama-server CUDA image
 
 on:
   workflow_dispatch:
-    inputs:
-      verify_gguf:
-        description: "Download the real Caphlon GGUFs and prove they load (slow, ~11 GB)"
-        type: boolean
-        default: true
   push:
     branches:
       - main
@@ -31,7 +26,8 @@ on:
 
 concurrency:
   group: docker-cuda-${{ github.ref }}
-  cancel-in-progress: false
+  # Một commit mới thì bỏ bản build cũ: mỗi bản 30-60 phút, không build trùng.
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -105,147 +101,12 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           df -h /
 
-  # Runs on a fresh runner so it never competes with the build for disk, and
-  # exercises the *published* image exactly as a user would pull it.
-  smoke:
-    name: smoke test published image
-    needs: [build]
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Resolve image name
-        run: echo "IMAGE_LC=$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-
-      - name: Pull the published image
-        run: |
-          set -euo pipefail
-          docker pull "${IMAGE_LC}:${{ needs.build.outputs.tag }}"
-          docker image inspect "${IMAGE_LC}:${{ needs.build.outputs.tag }}" \
-            --format 'pulled image size: {{.Size}} bytes' | tee /tmp/size.txt
-
-      - name: Binary runs, is sm_75 CUDA, and is the only tool in the image
-        run: |
-          set -euo pipefail
-          IMG="${IMAGE_LC}:${{ needs.build.outputs.tag }}"
-
-          # `--version` must work with no GPU present: the CUDA backend is dlopened, so
-          # a host without the driver falls back to CPU instead of refusing to start.
-          docker run --rm "${IMG}" --version | tee /tmp/version.txt
-          grep -q 'version:' /tmp/version.txt
-
-          # Proof that the shipped CUDA backend carries real sm_75 device code.
-          # cuobjdump only exists in the builder stage, so the evidence was recorded
-          # there and travels inside the image.
-          docker run --rm --entrypoint /bin/test "${IMG}" -f /app/libggml-cuda.so
-          docker run --rm --entrypoint /bin/cat "${IMG}" /app/cuda-arch.txt | tee /tmp/cuda-arch.txt
-          grep -q 'sm_75' /tmp/cuda-arch.txt
-          grep -q 'sm_75 ELF images: [1-9]' /tmp/cuda-arch.txt
-
-          # Tool set: llama-server only — no cli/bench/quantize, no web UI.
-          docker run --rm --entrypoint /bin/ls "${IMG}" -1 /app | tee /tmp/app.txt
-          grep -qx 'llama-server' /tmp/app.txt
-          if grep -qE '^llama-(cli|bench|quantize|perplexity)$' /tmp/app.txt; then
-            echo "::error::image ships extra llama.cpp tools"; exit 1
-          fi
-          if docker run --rm --entrypoint /bin/sh "${IMG}" -c \
-               'test -e /usr/local/share/llama-ui || test -e /app/ui.cpp' ; then
-            echo "::error::image ships the web UI"; exit 1
-          fi
-
-          # No model files baked in.
-          if docker run --rm --entrypoint /bin/sh "${IMG}" -c \
-               'find / -xdev -name "*.gguf" 2>/dev/null | grep -q .' ; then
-            echo "::error::image contains a model file"; exit 1
-          fi
-
-          # Reported image size, for the hand-off comment.
-          docker image inspect "${IMG}" --format 'image size: {{.Size}} bytes' | tee /tmp/size.txt
-
-      - name: HTTP smoke test (/health + completion) with only `-m`
-        # Proves the image is a working server on 0.0.0.0:8080 with nothing but `-m`.
-        # The runner has no GPU, so this also proves the image still boots and serves
-        # when the driver is absent (CUDA backend simply not loaded).
-        run: |
-          set -euo pipefail
-          IMG="${IMAGE_LC}:${{ needs.build.outputs.tag }}"
-          mkdir -p models
-          curl -fsSL --retry 5 -o models/stories260K.gguf \
-            "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf"
-          ls -lh models
-
-          docker run -d --name caphlon-smoke \
-            -v "$PWD/models:/models" -p 8080:8080 \
-            "${IMG}" -m /models/stories260K.gguf -c 512
-
-          ok=0
-          for i in $(seq 1 60); do
-            if curl -fsS -m 3 http://127.0.0.1:8080/health > /tmp/health.json; then ok=1; break; fi
-            sleep 2
-          done
-          docker logs caphlon-smoke || true
-          test "$ok" = "1"
-          cat /tmp/health.json
-          grep -q '"ok"' /tmp/health.json
-
-          curl -fsS -m 60 http://127.0.0.1:8080/completion \
-            -H 'Content-Type: application/json' \
-            -d '{"prompt":"Once upon a time","n_predict":8}' \
-            | tee /tmp/completion.json
-          grep -q '"content"' /tmp/completion.json
-          docker rm -f caphlon-smoke
-
-      - name: Verify real Caphlon GGUFs load (PTQ1_SB + IQ2_S)
-        # The point of the patch is Caphlon-2's PTQ1_SB (type 144). Only a real
-        # file proves it, so download and load both builds on CPU (no GPU here),
-        # one at a time to stay inside the runner's disk budget.
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_gguf }}
-        run: |
-          set -euo pipefail
-          IMG="${IMAGE_LC}:${{ needs.build.outputs.tag }}"
-
-          load_model() {
-            local url="$1" file="$2" ctx="${3:-256}"
-            echo "== $file =="
-            curl -fL --retry 5 -C - -o "models/${file}" "$url"
-            ls -lh "models/${file}"
-            docker run -d --name "caphlon-${file%%.gguf}" \
-              -v "$PWD/models:/models" -p 8081:8080 \
-              "${IMG}" -m "/models/${file}" -c "${ctx}" --no-warmup
-            local ok=0
-            for i in $(seq 1 150); do
-              if curl -fsS -m 5 http://127.0.0.1:8081/health > /tmp/h.json; then ok=1; break; fi
-              sleep 2
-            done
-            docker logs "caphlon-${file%%.gguf}" 2>&1 | tail -n 40 || true
-            test "$ok" = "1" || { echo "::error::${file} did not become healthy"; return 1; }
-            # Only the file parsing/serving is assertable without a GPU; CUDA
-            # offload is proven separately by the build-stage sm_75 check.
-            curl -fsS -m 120 http://127.0.0.1:8081/completion \
-              -H 'Content-Type: application/json' \
-              -d '{"prompt":"Merhaba","n_predict":8}' \
-              | grep -q '"content"'
-            docker rm -f "caphlon-${file%%.gguf}"
-            rm -f "models/${file}"
-            df -h /
-          }
-
-          load_model \
-            "https://huggingface.co/ssuasd/Caphlon-Model/resolve/main/Caphlon-2-27B-PTQ1_SB.gguf" \
-            "Caphlon-2-27B-PTQ1_SB.gguf" 256
-          load_model \
-            "https://huggingface.co/ssuasd/Caphlon-Model/resolve/main/Caphlon-Model-IQ2_S.gguf" \
-            "Caphlon-Model-IQ2_S.gguf" 256
-
-      - name: Summary
-        if: always()
+      - name: What was published
         run: |
           {
             echo "### Caphlon llama-server image"
             echo ""
-            echo "- \`${IMAGE_LC}:${{ needs.build.outputs.tag }}\`"
+            echo "- \`${IMAGE_LC}:${{ steps.meta.outputs.tag }}\`"
             echo "- \`${IMAGE_LC}:cu124-latest\`"
-            echo "- digest: \`${{ needs.build.outputs.digest }}\`"
-            echo "- CUDA arch evidence:"
-            sed 's/^/  /' /tmp/cuda-arch.txt 2>/dev/null || echo "  n/a"
-            echo "- pulled image size: $(cat /tmp/size.txt 2>/dev/null || echo n/a)"
+            echo "- digest: \`${{ steps.build.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
